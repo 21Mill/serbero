@@ -69,6 +69,30 @@ pub fn clocks(session: &Session, messages: &[Message], history: &[Event], now: i
 /// that call before a tick resends what is missing.
 pub(super) const RETRY_GRACE_SECS: i64 = 120;
 
+/// Which pending briefs a send covers.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Due {
+    /// Every pending brief: the caller already waited for sends in flight.
+    All,
+    /// Pending briefs recorded at least this many seconds ago, so a send
+    /// still in flight is left to finish.
+    OlderThan(i64),
+    /// Only the takeover's brief, recorded in the transaction that just
+    /// superseded the session. A handoff or guidance brief may still be on
+    /// its way; the timer resends it after the grace if it was not.
+    TakeoverOnly,
+}
+
+impl Due {
+    fn includes(self, subject: Subject, recorded_at: i64, now: i64) -> bool {
+        match self {
+            Self::All => true,
+            Self::OlderThan(age) => now - recorded_at >= age,
+            Self::TakeoverOnly => subject == Subject::TakenOver,
+        }
+    }
+}
+
 /// The session's briefs no solver received yet: each `brief_pending` event
 /// id with what it was about and when it was recorded, unless a
 /// `brief_sent` event covers it.
@@ -166,7 +190,8 @@ impl<S: DmSender + Send + Sync + 'static> Mediator<S> {
         };
         match session {
             Some(session) if session.state == SessionState::Superseded => {
-                self.send_pending_briefs(&session, now, 0).await
+                self.send_pending_briefs(&session, now, Due::TakeoverOnly)
+                    .await
             }
             _ => Ok(()),
         }
@@ -198,7 +223,7 @@ impl<S: DmSender + Send + Sync + 'static> Mediator<S> {
         };
         for session in superseded {
             if let Err(e) = self
-                .send_pending_briefs(&session, now, RETRY_GRACE_SECS)
+                .send_pending_briefs(&session, now, Due::OlderThan(RETRY_GRACE_SECS))
                 .await
             {
                 tracing::warn!(session_id = %session.session_id, error = %e, "takeover brief not sent; retried on the next tick");
@@ -206,17 +231,21 @@ impl<S: DmSender + Send + Sync + 'static> Mediator<S> {
         }
     }
 
-    /// Sends the session's pending briefs recorded at least `min_age`
-    /// seconds ago, each with the last turn's reading, and marks the ones a
-    /// solver received.
+    /// Sends the session's pending briefs that are `due`, each with the last
+    /// turn's reading, and marks the ones a solver received.
     pub(super) async fn send_pending_briefs(
         &self,
         session: &Session,
         now: i64,
-        min_age: i64,
+        due: Due,
     ) -> Result<()> {
-        // History is read under the lock, so a brief another caller has just
-        // delivered is seen as sent.
+        // Checked before waiting on `briefing`: a brief stalled on a slow
+        // relay must not hold up sessions with nothing to send.
+        if !self.has_due_brief(session, now, due)? {
+            return Ok(());
+        }
+        // History is read again under the lock, so a brief another caller
+        // has just delivered is seen as sent.
         let _briefing = self.briefing.lock().await;
         let (messages, history) = {
             let store = self.lock_store()?;
@@ -226,7 +255,7 @@ impl<S: DmSender + Send + Sync + 'static> Mediator<S> {
             )
         };
         for (pending, subject, recorded_at) in pending_briefs(session, &history) {
-            if now - recorded_at < min_age {
+            if !due.includes(subject, recorded_at, now) {
                 continue;
             }
             let last = self.last_reading(session, &messages)?;
@@ -241,6 +270,16 @@ impl<S: DmSender + Send + Sync + 'static> Mediator<S> {
             }
         }
         Ok(())
+    }
+
+    fn has_due_brief(&self, session: &Session, now: i64, due: Due) -> Result<bool> {
+        let history = {
+            let store = self.lock_store()?;
+            events::list_for_dispute(store.conn(), &session.dispute_id)?
+        };
+        Ok(pending_briefs(session, &history)
+            .into_iter()
+            .any(|(_, subject, recorded_at)| due.includes(subject, recorded_at, now)))
     }
 
     /// Resends "mediation could not start" notices no solver received, for
@@ -316,7 +355,7 @@ impl<S: DmSender + Send + Sync + 'static> Mediator<S> {
         if started.is_some_and(|at| now - at < RETRY_GRACE_SECS) {
             return Ok(());
         }
-        self.send_pending_briefs(session, now, 0).await?;
+        self.send_pending_briefs(session, now, Due::All).await?;
         // An opening that failed never reached the parties: Serbero writes
         // nothing more to them (`docs/spec.md` §7.2).
         let opening_failed =

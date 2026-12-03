@@ -2341,12 +2341,65 @@ async fn a_takeover_brief_is_retried_even_after_another_brief_got_through() {
     }
     script.outbox.fail_on(Some("solver took over"));
     take_over(&script).await;
-    wait_for_text(&script.outbox, "Dispute d1 · guidance sent").await;
     tokio::time::sleep(QUIET).await;
+    // The older guidance brief gets through; the takeover's does not.
+    script.mediator.tick(9_001 + 600).await.unwrap();
+    wait_for_text(&script.outbox, "Dispute d1 · guidance sent").await;
+    assert_eq!(open_briefs(&script), 1, "{:?}", event_kinds(&script));
     script.outbox.fail_on(None);
 
-    script.mediator.tick(9_001 + 600).await.unwrap();
+    script.mediator.tick(9_001 + 1200).await.unwrap();
 
     assert_eq!(takeover_briefs(&script), 1, "{:?}", event_kinds(&script));
     assert_eq!(open_briefs(&script), 0);
+}
+
+/// Found by review: a handoff brief may still be on its way when a solver
+/// takes the dispute over. The takeover's own send must leave it to the
+/// handoff (and, after the grace, to the timer), or solvers get it twice.
+#[tokio::test]
+async fn a_takeover_does_not_resend_a_handoff_brief_still_being_sent() {
+    let script = script_with(
+        &[],
+        Options {
+            handed_off: true,
+            ..Options::default()
+        },
+    )
+    .await;
+    {
+        let store = script.store.lock().unwrap();
+        events::append(
+            store.conn(),
+            &events::NewEvent {
+                dispute_id: "d1",
+                session_id: Some("s1"),
+                kind: "brief_pending",
+                payload: serde_json::json!({ "reason": "human_requested" }),
+                now: 9_000,
+            },
+        )
+        .unwrap();
+    }
+
+    take_over(&script).await;
+    tokio::time::sleep(QUIET).await;
+
+    assert!(
+        script.outbox.texts().is_empty(),
+        "{:?}",
+        script.outbox.texts()
+    );
+}
+
+/// Found by review: a takeover brief stalled on a slow relay holds
+/// `briefing`; a session with nothing pending must not wait for it.
+#[tokio::test]
+async fn a_tick_does_not_wait_for_a_stalled_brief_when_nothing_is_pending() {
+    let script = script(&[]).await;
+    let _stalled = script.mediator.briefing.lock().await;
+
+    let tick = tokio::time::timeout(Duration::from_secs(2), script.mediator.tick(9_001)).await;
+
+    assert!(tick.is_ok(), "the tick waited on another session's brief");
 }
